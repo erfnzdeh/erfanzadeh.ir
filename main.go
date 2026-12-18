@@ -39,32 +39,71 @@ type server struct {
 	ips        map[string]string
 }
 
-func (s *server) loadCounts() {
-	s.counts = make(map[string]int)
-	data, err := os.ReadFile(s.countsFile)
+// loadJSON fills v from path. A missing file is a fresh start. A file that
+// does not parse is moved aside rather than ignored: the next save would
+// otherwise overwrite the only copy of the lifetime counters with an empty
+// map, and /stats would quietly start again from zero.
+func loadJSON(path string, v any) {
+	data, err := os.ReadFile(path)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("could not read %s: %v", path, err)
+		}
 		return
 	}
-	json.Unmarshal(data, &s.counts)
+	if err := json.Unmarshal(data, v); err != nil {
+		aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		log.Printf("could not parse %s (%v); moved it to %s and starting empty", path, err, aside)
+		os.Rename(path, aside)
+	}
+}
+
+// saveJSON writes v to a temp file next to path and renames it over path, so
+// a crash or a full disk mid-write leaves the previous version intact instead
+// of a truncated file. The counters are rewritten on every download.
+func saveJSON(path string, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("could not encode %s: %v", path, err)
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		log.Printf("could not save %s: %v", path, err)
+		return
+	}
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Chmod(tmp.Name(), 0644)
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		log.Printf("could not save %s: %v", path, err)
+	}
+}
+
+func (s *server) loadCounts() {
+	s.counts = make(map[string]int)
+	loadJSON(s.countsFile, &s.counts)
 }
 
 func (s *server) saveCounts() {
-	data, _ := json.Marshal(s.counts)
-	os.WriteFile(s.countsFile, data, 0644)
+	saveJSON(s.countsFile, s.counts)
 }
 
 func (s *server) loadIPs() {
 	s.ips = make(map[string]string)
-	data, err := os.ReadFile(s.ipsFile)
-	if err != nil {
-		return
-	}
-	json.Unmarshal(data, &s.ips)
+	loadJSON(s.ipsFile, &s.ips)
 }
 
 func (s *server) saveIPs() {
-	data, _ := json.Marshal(s.ips)
-	os.WriteFile(s.ipsFile, data, 0644)
+	saveJSON(s.ipsFile, s.ips)
 }
 
 func (s *server) setIP(name, ip string) {
