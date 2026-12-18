@@ -3,9 +3,11 @@ package main
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +20,11 @@ import (
 var indexFS embed.FS
 
 const maxUploadBytes = 10 << 30 // 10 GB for user uploads
+
+// tempUploadPrefix names in-flight uploads inside uploadsDir. The leading dot
+// keeps them out of listDir, so they are never listed, counted against the
+// quota, or picked for eviction until they are renamed into place.
+const tempUploadPrefix = ".upload-"
 
 type fileEntry struct {
 	Name      string `json:"name"`
@@ -306,6 +313,15 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// handleUpload streams the "file" part straight into a hidden temp file in
+// uploadsDir and only then takes s.mu to enforce the quota and rename the file
+// into place.
+//
+// Holding s.mu for the copy would stall every download counter and listing
+// behind one slow upload. Going through ParseMultipartForm would also write
+// each file twice, first to os.TempDir (often a small tmpfs) and then here.
+// The rename means a reader never sees a half-written file, and a failed
+// upload never truncates an existing upload with the same name.
 func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -313,57 +329,109 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	reader, err := r.MultipartReader()
+	if err != nil {
 		http.Error(w, "file too large or bad request", http.StatusBadRequest)
 		return
 	}
 
-	file, header, err := r.FormFile("file")
+	part, err := nextFilePart(reader)
 	if err != nil {
-		http.Error(w, "missing file field", http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
+	defer part.Close()
 
-	if header.Size > maxUploadBytes {
-		http.Error(w, "file exceeds 2GB limit", http.StatusRequestEntityTooLarge)
-		return
-	}
-
-	name := filepath.Base(header.Filename)
-	if name == "." || name == "/" {
+	name := filepath.Base(part.FileName())
+	if name == "." || name == ".." || name == "/" {
 		http.Error(w, "invalid filename", http.StatusBadRequest)
 		return
 	}
 
+	tmp, err := os.CreateTemp(s.uploadsDir, tempUploadPrefix+"*")
+	if err != nil {
+		log.Printf("upload: create temp file: %v", err)
+		http.Error(w, "could not store upload", http.StatusInternalServerError)
+		return
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	written, err := io.Copy(tmp, part)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("file exceeds %d GB limit", maxUploadBytes>>30),
+				http.StatusRequestEntityTooLarge)
+			return
+		}
+		log.Printf("upload: %s aborted after %d bytes: %v", name, written, err)
+		http.Error(w, "upload interrupted", http.StatusBadRequest)
+		return
+	}
+	// CreateTemp makes the file 0600; keep the mode os.Create used to give.
+	os.Chmod(tmpPath, 0644)
+
+	ip := clientIP(r)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.enforce(header.Size); err != nil {
+	if err := s.enforce(written); err != nil {
 		http.Error(w, "storage full: "+err.Error(), http.StatusInsufficientStorage)
 		return
 	}
 
-	dst, err := os.Create(filepath.Join(s.uploadsDir, name))
-	if err != nil {
-		http.Error(w, err.Error(), 500)
+	if err := os.Rename(tmpPath, filepath.Join(s.uploadsDir, name)); err != nil {
+		log.Printf("upload: rename %s into place: %v", name, err)
+		http.Error(w, "could not store upload", http.StatusInternalServerError)
 		return
 	}
-	defer dst.Close()
+	committed = true
 
-	written, err := io.Copy(dst, file)
-	if err != nil {
-		os.Remove(filepath.Join(s.uploadsDir, name))
-		http.Error(w, err.Error(), 500)
-		return
-	}
-
-	ip := clientIP(r)
 	s.ips[name] = ip
 	s.saveIPs()
 	log.Printf("uploaded: %s (%d bytes) from %s", name, written, ip)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "name": name, "size": written})
+}
+
+// nextFilePart skips ordinary form fields and returns the first "file" part
+// that carries a filename.
+func nextFilePart(reader *multipart.Reader) (*multipart.Part, error) {
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			return nil, errors.New("missing file field")
+		}
+		if err != nil {
+			return nil, errors.New("file too large or bad request")
+		}
+		if part.FormName() == "file" && part.FileName() != "" {
+			return part, nil
+		}
+		part.Close()
+	}
+}
+
+// removeStaleTempUploads deletes in-flight files left behind by a crash or a
+// restart mid-upload. They are hidden from listDir, so nothing else would
+// ever reclaim the space.
+func removeStaleTempUploads(dir string) {
+	stale, _ := filepath.Glob(filepath.Join(dir, tempUploadPrefix+"*"))
+	for _, path := range stale {
+		if err := os.Remove(path); err == nil {
+			log.Printf("removed stale temp upload %s", filepath.Base(path))
+		}
+	}
 }
 
 func (s *server) resolveFile(name string) (string, error) {
@@ -408,6 +476,7 @@ func main() {
 
 	os.MkdirAll(assetsDir, 0755)
 	os.MkdirAll(uploadsDir, 0755)
+	removeStaleTempUploads(uploadsDir)
 
 	countsFile := filepath.Join(assetsDir, ".downloads.json")
 	if c := os.Getenv("COUNTS_FILE"); c != "" {
